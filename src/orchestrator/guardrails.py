@@ -208,13 +208,13 @@ def sanitize_tool_result(
         return sanitized_err
 
     try:
-        if resp_action == "lookup_order":
+        if resp_action in ("lookup_order", "refund_order", "cancel_order"):
             sanitized_order = _sanitize_order(
                 raw_result.get("order"), expected_merchant=expected_merchant
             )
             return {
                 "ok": True,
-                "action": "lookup_order",
+                "action": resp_action,
                 "status_code": 200,
                 "order": sanitized_order,
             }

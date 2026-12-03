@@ -113,11 +113,17 @@ class FakeShopHubChatModel(BaseChatModel):
     def _plan_tool_call(self, user_text: str) -> AIMessage:
         order_id = _extract_order_id(user_text)
         if order_id is not None:
+            if re.search(r"\brefund\b", user_text, re.IGNORECASE):
+                tool_name = "request_refund"
+            elif re.search(r"\bcancel\b", user_text, re.IGNORECASE):
+                tool_name = "request_cancel"
+            else:
+                tool_name = "lookup_order"
             return AIMessage(
                 content="",
                 tool_calls=[
                     {
-                        "name": "lookup_order",
+                        "name": tool_name,
                         "args": {"order_id": order_id},
                         "id": f"call_{uuid4().hex[:8]}",
                         "type": "tool_call",
@@ -148,6 +154,15 @@ class FakeShopHubChatModel(BaseChatModel):
             return AIMessage(content="Received an unreadable response from the orders service.")
 
         if not payload.get("ok"):
+            if payload.get("rejected") is True:
+                return AIMessage(
+                    content=redact_pii_text(
+                        str(
+                            payload.get("message")
+                            or f"Proposal rejected; order {payload.get('order_id')} was not modified."
+                        )
+                    )
+                )
             error = payload.get("error", "error")
             legacy = payload.get("legacy_response")
             if error == "order_not_found" or (isinstance(legacy, dict) and legacy.get("status") is False):
@@ -162,6 +177,15 @@ class FakeShopHubChatModel(BaseChatModel):
             )
 
         action = payload.get("action")
+        if action in ("refund_order", "cancel_order"):
+            order = payload.get("order") or {}
+            verb = "refunded" if action == "refund_order" else "cancelled"
+            return AIMessage(
+                content=redact_pii_text(
+                    f"Order {order.get('id')} for {order.get('customer_name')} has been {verb} "
+                    f"(status: {order.get('status')}, amount: ${float(order.get('total', 0)):.2f})."
+                )
+            )
         if action == "lookup_order":
             order = payload.get("order") or {}
             note = str(order.get("customer_note") or "").strip()
