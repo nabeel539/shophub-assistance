@@ -67,22 +67,27 @@ async def test_respx_store_api_legacy_status_false_handled_as_failure(respx_chat
     assert "not found" in resp.json()["answer"].lower()
 
 
-async def test_respx_store_api_timeout_and_500_handled_safely(respx_chat_env) -> None:
+async def test_respx_store_api_timeout_handled_safely(respx_chat_env) -> None:
     chat_http, mock = respx_chat_env
 
-    # 1. Timeout from Store API -> safe error message, no raw traceback.
-    mock.get("http://store-api/orders").mock(side_effect=httpx.ReadTimeout("timed out"))
+    route = mock.get("http://store-api/orders").mock(side_effect=httpx.ReadTimeout("timed out"))
     timeout_resp = await chat_http.post(
         "/chat",
         json={"message": "List paid orders"},
         headers={"Authorization": f"Bearer {TOKEN_A}"},
     )
+    assert route.called
+    assert route.call_count == 1
     assert timeout_resp.status_code == 200
-    assert "store_api_unreachable" in timeout_resp.json()["answer"]
-    assert "traceback" not in timeout_resp.json()["answer"].lower()
+    answer = timeout_resp.json()["answer"]
+    assert "store_api_unreachable" in answer
+    assert "traceback" not in answer.lower()
 
-    # 2. HTTP 500 with sensitive text in detail -> PII & token redacted cleanly.
-    mock.get("http://store-api/orders").mock(
+
+async def test_respx_store_api_500_handled_safely(respx_chat_env) -> None:
+    chat_http, mock = respx_chat_env
+
+    route = mock.get("http://store-api/orders").mock(
         return_value=httpx.Response(
             500,
             json={"detail": f"DB error for alice@example.com +1-555-0140 Bearer {TOKEN_A}"},
@@ -93,12 +98,14 @@ async def test_respx_store_api_timeout_and_500_handled_safely(respx_chat_env) ->
         json={"message": "List paid orders"},
         headers={"Authorization": f"Bearer {TOKEN_A}"},
     )
+    assert route.called
+    assert route.call_count == 1
     assert err_resp.status_code == 200
     answer = err_resp.json()["answer"]
+    assert "store_api_error" in answer
     assert "alice@example.com" not in answer
     assert "+1-555-0140" not in answer
     assert TOKEN_A not in answer
-    assert "store_api_error" in answer
 
 
 async def test_respx_store_api_malformed_json_does_not_crash(respx_chat_env) -> None:
