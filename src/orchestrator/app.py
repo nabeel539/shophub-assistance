@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -15,7 +16,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.orchestrator.a2a_client import OrdersA2AClient
 from src.orchestrator.config import OrchestratorConfig
@@ -33,14 +34,22 @@ class ChatRequest(BaseModel):
 class DecisionRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
     approved: bool
-    proposal_id: str | None = None
+    proposal_id: str = Field(..., min_length=1)
+
+    @field_validator("proposal_id")
+    @classmethod
+    def _validate_proposal_id(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("proposal_id must be a non-empty string")
+        return stripped
 
 
 class ChatResponse(BaseModel):
     thread_id: str
     merchant: str
     answer: str
-    status: Literal["completed", "awaiting_approval"] = "completed"
+    status: Literal["completed", "awaiting_approval", "failed"] = "completed"
     proposal: dict[str, Any] | None = None
     decision: Literal["approved", "rejected"] | None = None
 
@@ -164,6 +173,10 @@ def create_app(
 
     app = FastAPI(title="ShopHub Orchestrator Chat API", version="0.1.0", lifespan=lifespan)
     app.state.threads = {}
+    # Single-process per-thread locks and claimed proposal IDs prevent concurrent duplicate approvals.
+    # Multi-worker deployments (Phase 6+) require DB-level row locking or optimistic versioning.
+    app.state.thread_locks = {}
+    app.state.claimed_proposals = set()
 
     if store_http is not None and a2a_http is not None:
         _init_runtime(app, store_http, a2a_http)
@@ -198,38 +211,47 @@ def create_app(
             )
 
         run_cfg = _graph_config(thread_id, authorization or "", caller.merchant)
-        existing_state = await app.state.graph.aget_state(run_cfg)
-        if existing_state.interrupts:
+        thread_locks: dict[str, asyncio.Lock] = app.state.thread_locks
+        lock = thread_locks.setdefault(thread_id, asyncio.Lock())
+        if lock.locked():
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="Conversation has a pending approval proposal; submit a decision first.",
+                detail="Another request is already in progress for this conversation",
             )
 
-        result = await app.state.graph.ainvoke(
-            {"messages": [HumanMessage(content=payload.message)]},
-            config=run_cfg,
-        )
-        updated_state = await app.state.graph.aget_state(run_cfg)
-        messages = list(updated_state.values.get("messages", result.get("messages", [])))
-        threads[thread_id] = {
-            "merchant": caller.merchant,
-            "messages": messages,
-        }
+        async with lock:
+            existing_state = await app.state.graph.aget_state(run_cfg)
+            if existing_state.interrupts:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Conversation has a pending approval proposal; submit a decision first.",
+                )
 
-        interrupts = result.get("__interrupt__")
-        if interrupts:
-            proposal = interrupts[0].value
-            logger.info("chat_turn_awaiting_approval merchant=%s thread_id=%s", caller.merchant, thread_id)
-            return ChatResponse(
-                thread_id=thread_id,
-                merchant=caller.merchant,
-                status="awaiting_approval",
-                proposal=proposal,
-                answer=(
-                    f"Approval required to {proposal['action']} order {proposal['order_id']} "
-                    f"(${float(proposal['amount']):.2f}): {proposal['expected_change']}."
-                ),
+            result = await app.state.graph.ainvoke(
+                {"messages": [HumanMessage(content=payload.message)]},
+                config=run_cfg,
             )
+            updated_state = await app.state.graph.aget_state(run_cfg)
+            messages = list(updated_state.values.get("messages", result.get("messages", [])))
+            threads[thread_id] = {
+                "merchant": caller.merchant,
+                "messages": messages,
+            }
+
+            interrupts = result.get("__interrupt__")
+            if interrupts:
+                proposal = interrupts[0].value
+                logger.info("chat_turn_awaiting_approval merchant=%s thread_id=%s", caller.merchant, thread_id)
+                return ChatResponse(
+                    thread_id=thread_id,
+                    merchant=caller.merchant,
+                    status="awaiting_approval",
+                    proposal=proposal,
+                    answer=(
+                        f"Approval required to {proposal['action']} order {proposal['order_id']} "
+                        f"(${float(proposal['amount']):.2f}): {proposal['expected_change']}."
+                    ),
+                )
 
         answer = str(messages[-1].content) if messages else ""
         logger.info("chat_turn_completed merchant=%s thread_id=%s", caller.merchant, thread_id)
@@ -271,57 +293,98 @@ def create_app(
             )
 
         run_cfg = _graph_config(thread_id, authorization or "", caller.merchant)
-        state_snap = await app.state.graph.aget_state(run_cfg)
-        if not state_snap.interrupts:
+        thread_locks: dict[str, asyncio.Lock] = app.state.thread_locks
+        lock = thread_locks.setdefault(thread_id, asyncio.Lock())
+        if lock.locked():
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="No pending approval proposal for this conversation",
+                detail="An approval decision is already in progress for this conversation",
             )
 
-        proposal = state_snap.interrupts[0].value
-        if not isinstance(proposal, dict) or proposal.get("merchant") != caller.merchant:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Proposal does not belong to the authenticated merchant",
-            )
-        if payload.proposal_id is not None and payload.proposal_id.strip() != proposal.get("proposal_id"):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Proposal ID does not match the pending proposal",
-            )
+        async with lock:
+            state_snap = await app.state.graph.aget_state(run_cfg)
+            if not state_snap.interrupts:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="No pending approval proposal for this conversation",
+                )
 
-        result = await app.state.graph.ainvoke(
-            Command(
-                resume={
-                    "approved": payload.approved,
-                    "proposal_id": proposal["proposal_id"],
-                    "merchant": caller.merchant,
-                }
-            ),
-            config=run_cfg,
-        )
-        updated_state = await app.state.graph.aget_state(run_cfg)
-        messages = list(updated_state.values.get("messages", result.get("messages", [])))
-        threads[thread_id] = {
-            "merchant": caller.merchant,
-            "messages": messages,
-        }
+            proposal = state_snap.interrupts[0].value
+            if not isinstance(proposal, dict) or proposal.get("merchant") != caller.merchant:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Proposal does not belong to the authenticated merchant",
+                )
+            proposal_id = str(proposal.get("proposal_id") or "")
+            if payload.proposal_id != proposal_id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Proposal ID does not match the pending proposal",
+                )
+            claimed: set[str] = app.state.claimed_proposals
+            if proposal.get("status") != "pending" or proposal_id in claimed:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Proposal has already been claimed or resolved",
+                )
+            claimed.add(proposal_id)
+
+            resolved = False
+            try:
+                result = await app.state.graph.ainvoke(
+                    Command(
+                        resume={
+                            "approved": payload.approved,
+                            "proposal_id": proposal_id,
+                            "merchant": caller.merchant,
+                        }
+                    ),
+                    config=run_cfg,
+                )
+                resolved = True
+                updated_state = await app.state.graph.aget_state(run_cfg)
+            except Exception as exc:
+                if not resolved:
+                    claimed.discard(proposal_id)
+                logger.warning(
+                    "chat_decision_execution_error merchant=%s thread_id=%s resolved=%s error_type=%s",
+                    caller.merchant,
+                    thread_id,
+                    resolved,
+                    type(exc).__name__,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Failed to process approval decision; please retry or inspect order status.",
+                ) from exc
+
+            messages = list(updated_state.values.get("messages", result.get("messages", [])))
+            threads[thread_id] = {
+                "merchant": caller.merchant,
+                "messages": messages,
+            }
+            resolved_proposal = updated_state.values.get("last_proposal") or proposal
 
         answer = str(messages[-1].content) if messages else ""
         decision_label: Literal["approved", "rejected"] = (
             "approved" if payload.approved else "rejected"
         )
+        proposal_status = str(resolved_proposal.get("status") or "")
+        response_status: Literal["completed", "failed"] = (
+            "failed" if proposal_status == "failed" else "completed"
+        )
         logger.info(
-            "chat_decision_completed merchant=%s thread_id=%s decision=%s",
+            "chat_decision_completed merchant=%s thread_id=%s decision=%s proposal_status=%s",
             caller.merchant,
             thread_id,
             decision_label,
+            proposal_status,
         )
         return ChatResponse(
             thread_id=thread_id,
             merchant=caller.merchant,
-            status="completed",
-            proposal=proposal,
+            status=response_status,
+            proposal=resolved_proposal,
             decision=decision_label,
             answer=answer,
         )

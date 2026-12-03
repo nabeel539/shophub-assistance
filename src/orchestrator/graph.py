@@ -77,6 +77,7 @@ class OrchestratorState(TypedDict):
     pending_proposal: dict[str, Any] | None
     pending_tool_call_id: str | None
     pending_tool_name: str | None
+    last_proposal: dict[str, Any] | None
 
 
 def _build_proposal(order: dict[str, Any], action: str) -> dict[str, Any]:
@@ -84,6 +85,7 @@ def _build_proposal(order: dict[str, Any], action: str) -> dict[str, Any]:
     expected_status = _TARGET_STATUS[action]
     return {
         "proposal_id": str(uuid4()),
+        "status": "pending",
         "order_id": str(order["id"]),
         "merchant": str(order["merchant"]),
         "action": action,
@@ -95,13 +97,21 @@ def _build_proposal(order: dict[str, Any], action: str) -> dict[str, Any]:
     }
 
 
-def _rejection_message(
-    action: str, proposal_id: str, order_id: str, reason: str, error: str = "proposal_rejected"
+def _outcome_message(
+    action: str,
+    proposal_id: str,
+    order_id: str,
+    reason: str,
+    *,
+    rejected: bool = False,
+    proposal_failed: bool = False,
+    error: str = "proposal_rejected",
 ) -> dict[str, Any]:
     return {
         "ok": False,
         "action": f"{action}_order",
-        "rejected": True,
+        "rejected": rejected,
+        "proposal_failed": proposal_failed,
         "error": error,
         "proposal_id": proposal_id,
         "order_id": order_id,
@@ -260,10 +270,18 @@ def build_orchestrator_graph(
         if not isinstance(proposal, dict):
             return {
                 **cleared,
+                "last_proposal": {"status": "failed", "error": "stale_proposal"},
                 "messages": [
                     ToolMessage(
                         content=json.dumps(
-                            _rejection_message("refund", "", "", "No pending proposal found.", "stale_proposal")
+                            _outcome_message(
+                                "refund",
+                                "",
+                                "",
+                                "No pending proposal found.",
+                                proposal_failed=True,
+                                error="stale_proposal",
+                            )
                         ),
                         tool_call_id=tool_call_id,
                         name=tool_name,
@@ -279,14 +297,17 @@ def build_orchestrator_graph(
             logger.info("proposal_rejected action=%s order_id=%s", action, order_id)
             return {
                 **cleared,
+                "last_proposal": {**proposal, "status": "rejected"},
                 "messages": [
                     ToolMessage(
                         content=json.dumps(
-                            _rejection_message(
+                            _outcome_message(
                                 action,
                                 proposal_id,
                                 order_id,
                                 f"Proposal rejected by user; order {order_id} was not modified.",
+                                rejected=True,
+                                error="proposal_rejected",
                             )
                         ),
                         tool_call_id=tool_call_id,
@@ -310,15 +331,17 @@ def build_orchestrator_graph(
             logger.warning("proposal_validation_failed order_id=%s", order_id)
             return {
                 **cleared,
+                "last_proposal": {**proposal, "status": "failed", "error": "approval_validation_failed"},
                 "messages": [
                     ToolMessage(
                         content=json.dumps(
-                            _rejection_message(
+                            _outcome_message(
                                 action or "refund",
                                 proposal_id,
                                 order_id,
                                 "Proposal validation failed; no action executed.",
-                                "approval_validation_failed",
+                                proposal_failed=True,
+                                error="approval_validation_failed",
                             )
                         ),
                         tool_call_id=tool_call_id,
@@ -342,15 +365,17 @@ def build_orchestrator_graph(
             logger.warning("proposal_stale_state order_id=%s", order_id)
             return {
                 **cleared,
+                "last_proposal": {**proposal, "status": "failed", "error": "stale_proposal"},
                 "messages": [
                     ToolMessage(
                         content=json.dumps(
-                            _rejection_message(
+                            _outcome_message(
                                 action,
                                 proposal_id,
                                 order_id,
                                 f"Order {order_id} state changed before approval; proposal is stale.",
-                                "stale_proposal",
+                                proposal_failed=True,
+                                error="stale_proposal",
                             )
                         ),
                         tool_call_id=tool_call_id,
@@ -370,17 +395,34 @@ def build_orchestrator_graph(
             raw_result=exec_raw,
             expected_merchant=expected_merchant,
         )
+        succeeded = bool(exec_sanitized.get("ok"))
+        proposal_status = "executed" if succeeded else "failed"
+        last_proposal = {**proposal, "status": proposal_status}
+        if not succeeded:
+            last_proposal["error"] = str(exec_sanitized.get("error") or "tool_execution_error")
+
         logger.info(
-            "proposal_executed action=%s order_id=%s ok=%s",
+            "proposal_resolved action=%s order_id=%s status=%s",
             a2a_action,
             order_id,
-            exec_sanitized.get("ok"),
+            proposal_status,
+        )
+        tool_payload = (
+            {**exec_sanitized, "proposal_id": proposal_id, "proposal_status": "executed"}
+            if succeeded
+            else {
+                **exec_sanitized,
+                "proposal_id": proposal_id,
+                "proposal_status": "failed",
+                "proposal_failed": True,
+            }
         )
         return {
             **cleared,
+            "last_proposal": last_proposal,
             "messages": [
                 ToolMessage(
-                    content=json.dumps(exec_sanitized),
+                    content=json.dumps(tool_payload),
                     tool_call_id=tool_call_id,
                     name=tool_name,
                 )

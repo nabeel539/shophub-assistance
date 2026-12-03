@@ -163,6 +163,14 @@ class FakeShopHubChatModel(BaseChatModel):
                         )
                     )
                 )
+            if payload.get("proposal_failed") is True:
+                return AIMessage(
+                    content=redact_pii_text(
+                        f"Order action failed ({payload.get('error', 'error')}): "
+                        f"{payload.get('message', 'Backend mutation failed.')} "
+                        "No automatic retry was performed; verify the order status and submit a new request if needed."
+                    )
+                )
             error = payload.get("error", "error")
             legacy = payload.get("legacy_response")
             if error == "order_not_found" or (isinstance(legacy, dict) and legacy.get("status") is False):
