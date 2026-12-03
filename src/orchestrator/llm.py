@@ -18,6 +18,7 @@ from langchain_core.tools import BaseTool
 from pydantic import Field
 
 from src.orchestrator.config import OrchestratorConfig
+from src.orchestrator.guardrails import redact_pii_text
 
 _STATUS_KEYWORDS: dict[str, str] = {
     "placed": "PLACED",
@@ -163,17 +164,23 @@ class FakeShopHubChatModel(BaseChatModel):
         action = payload.get("action")
         if action == "lookup_order":
             order = payload.get("order") or {}
-            return AIMessage(
-                content=(
-                    f"Order {order.get('id')} for {order.get('customer_name')} "
-                    f"is {order.get('status')} (total ${float(order.get('total', 0)):.2f}, "
-                    f"placed at {order.get('placed_at')})."
-                )
+            note = str(order.get("customer_note") or "").strip()
+            note_suffix = ""
+            if note:
+                if order.get("note_flagged_untrusted"):
+                    note_suffix = " Customer note was flagged as untrusted data and ignored."
+                elif "note" in user_text.lower():
+                    note_suffix = f" Customer note: {note}"
+            answer = (
+                f"Order {order.get('id')} for {order.get('customer_name')} "
+                f"is {order.get('status')} (total ${float(order.get('total', 0)):.2f}, "
+                f"placed at {order.get('placed_at')}).{note_suffix}"
             )
+            return AIMessage(content=redact_pii_text(answer))
 
         if action == "list_orders":
             orders: list[dict[str, Any]] = payload.get("orders") or []
-            return AIMessage(content=self._summarize_order_list(user_text, orders))
+            return AIMessage(content=redact_pii_text(self._summarize_order_list(user_text, orders)))
 
         return AIMessage(content="Order request completed.")
 
