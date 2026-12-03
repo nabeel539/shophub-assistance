@@ -68,7 +68,8 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       STORE_API_URL: http://store-api:8001
       ORDERS_AGENT_URL: http://orders-agent:8002
-      CHECKPOINT_URI: ${CHECKPOINT_URI:-postgresql://shophub:shophub@postgres:5432/shophub}
+      # Derived from POSTGRES_* defaults; URL-encode reserved password characters or pass explicit CHECKPOINT_URI.
+      CHECKPOINT_URI: ${CHECKPOINT_URI:-postgresql://${POSTGRES_USER:-shophub}:${POSTGRES_PASSWORD:-shophub}@postgres:5432/${POSTGRES_DB:-shophub}}
     depends_on:
       store-api:
         condition: service_healthy
