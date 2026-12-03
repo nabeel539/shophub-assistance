@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
-from langchain_core.callbacks import CallbackManagerForLLMRun
+from langchain_core.callbacks import AsyncCallbackManagerForLLMRun, CallbackManagerForLLMRun
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    BaseMessage,
+    HumanMessage,
+    ToolMessage,
+)
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 from pydantic import Field
@@ -109,6 +115,42 @@ class FakeShopHubChatModel(BaseChatModel):
             reply = self._answer_from_tool_results(user_text, tool_messages)
 
         return ChatResult(generations=[ChatGeneration(message=reply)])
+
+    async def _astream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        result = self._generate(messages, stop=stop, **kwargs)
+        reply = result.generations[0].message
+        if isinstance(reply, AIMessage) and reply.tool_calls:
+            tool_chunks = [
+                {
+                    "name": tc["name"],
+                    "args": json.dumps(tc.get("args") or {}),
+                    "id": tc["id"],
+                    "index": idx,
+                    "type": "tool_call_chunk",
+                }
+                for idx, tc in enumerate(reply.tool_calls)
+            ]
+            chunk = ChatGenerationChunk(
+                message=AIMessageChunk(content="", tool_call_chunks=tool_chunks)
+            )
+            if run_manager:
+                await run_manager.on_llm_new_token("", chunk=chunk)
+            yield chunk
+            return
+
+        text = str(reply.content or "")
+        tokens = re.findall(r"\S+\s*", text) or ([text] if text else [""])
+        for tok in tokens:
+            chunk = ChatGenerationChunk(message=AIMessageChunk(content=tok))
+            if run_manager:
+                await run_manager.on_llm_new_token(tok, chunk=chunk)
+            yield chunk
 
     def _plan_tool_call(self, user_text: str) -> AIMessage:
         order_id = _extract_order_id(user_text)

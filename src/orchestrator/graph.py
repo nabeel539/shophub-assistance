@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import json
 import logging
+import operator
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Annotated, Any, Literal, TypedDict
 from uuid import uuid4
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
+from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import tools_condition
+from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 
 from src.orchestrator.a2a_client import OrdersA2AClient
@@ -22,6 +28,39 @@ from src.orchestrator.guardrails import sanitize_tool_result
 from src.orchestrator.llm import get_chat_model
 
 logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def open_checkpointer(checkpoint_uri: str) -> AsyncIterator[Any]:
+    """Open and initialize a persistent LangGraph checkpointer (PostgreSQL or SQLite)."""
+    uri = checkpoint_uri.strip()
+    if uri.startswith(("postgresql://", "postgres://")):
+        from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+        from psycopg.rows import dict_row
+        from psycopg_pool import AsyncConnectionPool
+
+        pool = AsyncConnectionPool(
+            conninfo=uri,
+            open=False,
+            kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+        )
+        await pool.open()
+        try:
+            saver = AsyncPostgresSaver(pool)
+            await saver.setup()
+            yield saver
+        finally:
+            await pool.close()
+        return
+
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+    db_path = uri[len("sqlite:///") :] if uri.startswith("sqlite:///") else uri
+    if db_path != ":memory:":
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    async with AsyncSqliteSaver.from_conn_string(db_path) as saver:
+        await saver.setup()
+        yield saver
 
 _ELIGIBLE_STATUSES: dict[str, frozenset[str]] = {
     "refund": frozenset({"PAID", "SHIPPED", "DELIVERED"}),
@@ -72,12 +111,22 @@ def request_cancel(order_id: str) -> dict[str, Any]:
 ORDER_TOOLS = [list_orders, lookup_order, request_refund, request_cancel]
 
 
+@dataclass(frozen=True)
+class RequestContext:
+    """Per-request runtime context passed into nodes without persisting credentials."""
+
+    auth_header: str = ""
+    merchant: str = ""
+
+
 class OrchestratorState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
+    merchant: str | None
     pending_proposal: dict[str, Any] | None
     pending_tool_call_id: str | None
     pending_tool_name: str | None
     last_proposal: dict[str, Any] | None
+    resolved_proposal_ids: Annotated[list[str], operator.add]
 
 
 def _build_proposal(order: dict[str, Any], action: str) -> dict[str, Any]:
@@ -134,12 +183,12 @@ def build_orchestrator_graph(
         return {"messages": [reply]}
 
     async def tools_node(
-        state: OrchestratorState, config: RunnableConfig
+        state: OrchestratorState, runtime: Runtime[RequestContext]
     ) -> dict[str, Any]:
-        configurable = config.get("configurable") or {}
-        auth_header = str(configurable.get("auth_header") or "")
-        expected_merchant = configurable.get("merchant")
-        expected_merchant_str = str(expected_merchant) if expected_merchant else None
+        writer = get_stream_writer()
+        ctx = runtime.context
+        auth_header = ctx.auth_header if ctx else ""
+        expected_merchant_str = ctx.merchant if ctx and ctx.merchant else None
 
         last_msg = state["messages"][-1]
         if not isinstance(last_msg, AIMessage) or not last_msg.tool_calls:
@@ -153,6 +202,7 @@ def build_orchestrator_graph(
             if name in ("request_refund", "request_cancel"):
                 action = "refund" if name == "request_refund" else "cancel"
                 order_id = str(args.get("order_id") or args.get("id") or "").strip()
+                writer({"event": "tool_started", "tool": name, "order_id": order_id})
                 raw_lookup = await a2a_client.call_action(
                     "lookup_order",
                     {"id": order_id},
@@ -164,6 +214,7 @@ def build_orchestrator_graph(
                     expected_merchant=expected_merchant_str,
                 )
                 if not sanitized_lookup.get("ok"):
+                    writer({"event": "tool_finished", "tool": name, "ok": False})
                     tool_messages.append(
                         ToolMessage(
                             content=json.dumps(sanitized_lookup),
@@ -175,6 +226,7 @@ def build_orchestrator_graph(
 
                 order = sanitized_lookup["order"]
                 if order["status"] not in _ELIGIBLE_STATUSES[action]:
+                    writer({"event": "tool_finished", "tool": name, "ok": False})
                     ineligible = {
                         "ok": False,
                         "action": f"{action}_order",
@@ -192,6 +244,7 @@ def build_orchestrator_graph(
                     continue
 
                 proposal = _build_proposal(order, action)
+                writer({"event": "tool_finished", "tool": name, "ok": True})
                 logger.info(
                     "proposal_created action=%s order_id=%s merchant=%s",
                     action,
@@ -205,6 +258,7 @@ def build_orchestrator_graph(
                     "pending_tool_name": name,
                 }
 
+            writer({"event": "tool_started", "tool": name})
             if name == "list_orders":
                 raw_result = await a2a_client.call_action(
                     "list_orders",
@@ -230,6 +284,7 @@ def build_orchestrator_graph(
                 raw_result=raw_result,
                 expected_merchant=expected_merchant_str,
             )
+            writer({"event": "tool_finished", "tool": name, "ok": bool(sanitized.get("ok"))})
             logger.info(
                 "orchestrator_tool_completed tool=%s ok=%s",
                 name,
@@ -253,8 +308,9 @@ def build_orchestrator_graph(
         return "approval" if state.get("pending_proposal") else "agent"
 
     async def approval_node(
-        state: OrchestratorState, config: RunnableConfig
+        state: OrchestratorState, runtime: Runtime[RequestContext]
     ) -> dict[str, Any]:
+        writer = get_stream_writer()
         proposal = state.get("pending_proposal")
         tool_call_id = state.get("pending_tool_call_id") or ""
         tool_name = state.get("pending_tool_name") or "request_refund"
@@ -292,12 +348,14 @@ def build_orchestrator_graph(
         action = str(proposal.get("action") or "")
         order_id = str(proposal.get("order_id") or "")
         proposal_id = str(proposal.get("proposal_id") or "")
+        resolved_ids = [proposal_id] if proposal_id else []
 
         if not isinstance(decision, dict) or decision.get("approved") is not True:
             logger.info("proposal_rejected action=%s order_id=%s", action, order_id)
             return {
                 **cleared,
                 "last_proposal": {**proposal, "status": "rejected"},
+                "resolved_proposal_ids": resolved_ids,
                 "messages": [
                     ToolMessage(
                         content=json.dumps(
@@ -316,9 +374,9 @@ def build_orchestrator_graph(
                 ],
             }
 
-        configurable = config.get("configurable") or {}
-        auth_header = str(configurable.get("auth_header") or "")
-        expected_merchant = str(configurable.get("merchant") or "")
+        ctx = runtime.context
+        auth_header = ctx.auth_header if ctx else ""
+        expected_merchant = ctx.merchant if ctx else ""
 
         # Validate caller merchant, proposal_id, and action before execution.
         if (
@@ -332,6 +390,7 @@ def build_orchestrator_graph(
             return {
                 **cleared,
                 "last_proposal": {**proposal, "status": "failed", "error": "approval_validation_failed"},
+                "resolved_proposal_ids": resolved_ids,
                 "messages": [
                     ToolMessage(
                         content=json.dumps(
@@ -351,6 +410,7 @@ def build_orchestrator_graph(
             }
 
         # Re-verify current order ownership and status to prevent stale or duplicate execution.
+        writer({"event": "tool_started", "tool": "lookup_order", "order_id": order_id})
         recheck_raw = await a2a_client.call_action(
             "lookup_order",
             {"id": order_id},
@@ -361,11 +421,13 @@ def build_orchestrator_graph(
             raw_result=recheck_raw,
             expected_merchant=expected_merchant,
         )
+        writer({"event": "tool_finished", "tool": "lookup_order", "ok": bool(recheck.get("ok"))})
         if not recheck.get("ok") or recheck["order"]["status"] != proposal.get("current_status"):
             logger.warning("proposal_stale_state order_id=%s", order_id)
             return {
                 **cleared,
                 "last_proposal": {**proposal, "status": "failed", "error": "stale_proposal"},
+                "resolved_proposal_ids": resolved_ids,
                 "messages": [
                     ToolMessage(
                         content=json.dumps(
@@ -385,6 +447,7 @@ def build_orchestrator_graph(
             }
 
         a2a_action = f"{action}_order"
+        writer({"event": "tool_started", "tool": a2a_action, "order_id": order_id})
         exec_raw = await a2a_client.call_action(
             a2a_action,
             {"id": order_id},
@@ -396,6 +459,7 @@ def build_orchestrator_graph(
             expected_merchant=expected_merchant,
         )
         succeeded = bool(exec_sanitized.get("ok"))
+        writer({"event": "tool_finished", "tool": a2a_action, "ok": succeeded})
         proposal_status = "executed" if succeeded else "failed"
         last_proposal = {**proposal, "status": proposal_status}
         if not succeeded:
@@ -420,6 +484,7 @@ def build_orchestrator_graph(
         return {
             **cleared,
             "last_proposal": last_proposal,
+            "resolved_proposal_ids": resolved_ids,
             "messages": [
                 ToolMessage(
                     content=json.dumps(tool_payload),
@@ -429,7 +494,7 @@ def build_orchestrator_graph(
             ],
         }
 
-    builder = StateGraph(OrchestratorState)
+    builder = StateGraph(OrchestratorState, context_schema=RequestContext)
     builder.add_node("agent", agent_node)
     builder.add_node("tools", tools_node)
     builder.add_node("approval", approval_node)
@@ -449,13 +514,9 @@ async def run_orchestrator_turn(
     history: list[BaseMessage] | None = None,
 ) -> dict[str, Any]:
     input_messages = [*(history or []), HumanMessage(content=user_message)]
-    configurable: dict[str, Any] = {"auth_header": auth_header}
-    if merchant:
-        configurable["merchant"] = merchant
-
     result = await graph.ainvoke(
         {"messages": input_messages},
-        config={"configurable": configurable},
+        context=RequestContext(auth_header=auth_header, merchant=merchant or ""),
     )
     messages = result["messages"]
     answer = str(messages[-1].content) if messages else ""
