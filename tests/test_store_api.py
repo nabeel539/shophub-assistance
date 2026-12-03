@@ -74,6 +74,10 @@ def test_merchant_isolation_on_list_and_lookup(client: TestClient) -> None:
     assert orders_a
     assert all(o["merchant"] == "merchant_a" for o in orders_a)
 
+    orders_b = client.get("/orders", headers=_auth(TOKEN_B)).json()
+    assert orders_b
+    assert all(o["merchant"] == "merchant_b" for o in orders_b)
+
     paid_a = client.get("/orders?status=PAID", headers=_auth(TOKEN_A)).json()
     assert paid_a
     assert all(o["merchant"] == "merchant_a" and o["status"] == "PAID" for o in paid_a)
@@ -86,10 +90,13 @@ def test_merchant_isolation_on_list_and_lookup(client: TestClient) -> None:
     assert own.json()["order"]["merchant"] == "merchant_a"
 
     # Foreign order lookup returns legacy HTTP 200 + status=False (indistinguishable from missing).
-    foreign = client.get("/orders/lookup?id=2041", headers=_auth(TOKEN_A))
+    foreign_a = client.get("/orders/lookup?id=2041", headers=_auth(TOKEN_A))
+    foreign_b = client.get("/orders/lookup?id=1042", headers=_auth(TOKEN_B))
     missing = client.get("/orders/lookup?id=9999", headers=_auth(TOKEN_A))
-    assert foreign.status_code == 200
-    assert foreign.json() == {"status": False, "message": "Order not found"}
+    assert foreign_a.status_code == 200
+    assert foreign_a.json() == {"status": False, "message": "Order not found"}
+    assert foreign_b.status_code == 200
+    assert foreign_b.json() == {"status": False, "message": "Order not found"}
     assert missing.status_code == 200
     assert missing.json() == {"status": False, "message": "Order not found"}
 
