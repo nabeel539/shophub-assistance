@@ -27,6 +27,19 @@ def _missing_auth_error(action: str) -> dict[str, Any]:
     }
 
 
+def _parse_json(response: httpx.Response, action: str) -> tuple[Any | None, dict[str, Any] | None]:
+    try:
+        return response.json(), None
+    except ValueError:
+        return None, {
+            "ok": False,
+            "action": action,
+            "status_code": 502,
+            "error": "store_api_error",
+            "message": "Invalid JSON response from Store API",
+        }
+
+
 def _has_bearer_token(auth_header: str | None) -> bool:
     return bool(auth_header and auth_header.lower().startswith("bearer ") and len(auth_header) > 7)
 
@@ -62,11 +75,14 @@ async def list_orders(
             "error": "store_api_error",
             "message": _extract_detail(resp),
         }
+    orders, err = _parse_json(resp, "list_orders")
+    if err is not None:
+        return err
     return {
         "ok": True,
         "action": "list_orders",
         "status_code": 200,
-        "orders": resp.json(),
+        "orders": orders,
     }
 
 
@@ -102,7 +118,17 @@ async def lookup_order(
         }
 
     # Preserve legacy HTTP 200 + {"status": false, "message": ...} envelope.
-    body = resp.json()
+    body, err = _parse_json(resp, "lookup_order")
+    if err is not None:
+        return err
+    if not isinstance(body, dict):
+        return {
+            "ok": False,
+            "action": "lookup_order",
+            "status_code": 502,
+            "error": "store_api_error",
+            "message": "Unexpected lookup payload from Store API",
+        }
     if body.get("status") is False:
         return {
             "ok": False,
@@ -147,11 +173,14 @@ async def _mutate_order(
         }
 
     if resp.status_code == 200:
+        order_data, err = _parse_json(resp, action)
+        if err is not None:
+            return err
         return {
             "ok": True,
             "action": action,
             "status_code": 200,
-            "order": resp.json(),
+            "order": order_data,
         }
     if resp.status_code == 404:
         error_code = "order_not_found"
