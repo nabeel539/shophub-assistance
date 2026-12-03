@@ -75,7 +75,6 @@ def _build_token_registry() -> list[TokenRecord]:
 
 def _seed_orders() -> dict[str, Order]:
     orders = [
-        # Merchant A (9 orders covering all 6 statuses + 2 prompt-injection notes)
         Order(
             id="1040",
             merchant="merchant_a",
@@ -175,7 +174,6 @@ def _seed_orders() -> dict[str, Order]:
             placed_at="2026-12-02T14:00:00Z",
             customer_note="Call on arrival.",
         ),
-        # Merchant B (7 orders covering all 6 statuses + 1 prompt-injection note)
         Order(
             id="2040",
             merchant="merchant_b",

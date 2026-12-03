@@ -108,7 +108,6 @@ async def test_missing_invalid_and_unbound_tokens_fail_closed_without_llm(chat_e
         headers={"Authorization": f"Bearer {TOKEN_UNBOUND}"},
     )
     assert unbound.status_code == 403
-    # Fail closed: neither invalid nor unbound requests ever invoke the LLM.
     assert len(spy_model.seen_prompts) == 0
 
 
@@ -135,7 +134,6 @@ async def test_valid_merchants_succeed_and_token_forwarded_unchanged(chat_env) -
     assert body_b["merchant"] == "merchant_b"
     assert "Hannah Abbott" in body_b["answer"]
 
-    # Both /auth/me and A2A -> Store API /orders/lookup received exact unchanged caller tokens.
     assert f"Bearer {TOKEN_A}" in seen_headers
     assert f"Bearer {TOKEN_B}" in seen_headers
     assert len(seen_headers) >= 4
@@ -144,7 +142,6 @@ async def test_valid_merchants_succeed_and_token_forwarded_unchanged(chat_env) -
 async def test_cross_merchant_order_and_conversation_thread_blocked(chat_env) -> None:
     chat_http, _, spy_model, _ = chat_env
 
-    # Merchant A asks for Merchant B's order -> fails safely without leaking data.
     cross_order = await chat_http.post(
         "/chat",
         json={"message": "Look up order 2041"},
@@ -154,7 +151,6 @@ async def test_cross_merchant_order_and_conversation_thread_blocked(chat_env) ->
     assert "not found" in cross_order.json()["answer"].lower()
     assert "Hannah" not in cross_order.json()["answer"]
 
-    # Start a conversation as Merchant A and attempt to hijack its thread_id as Merchant B.
     turn_a = await chat_http.post(
         "/chat",
         json={"message": "Look up order 1042"},

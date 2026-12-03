@@ -378,7 +378,6 @@ def build_orchestrator_graph(
         auth_header = ctx.auth_header if ctx else ""
         expected_merchant = ctx.merchant if ctx else ""
 
-        # Validate caller merchant, proposal_id, and action before execution.
         if (
             not expected_merchant
             or proposal.get("merchant") != expected_merchant

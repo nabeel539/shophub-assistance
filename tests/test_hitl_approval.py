@@ -68,7 +68,6 @@ def test_llm_cannot_call_direct_mutation_or_approval_tools() -> None:
 async def test_refund_proposal_approve_and_duplicate_rejection(hitl_env) -> None:
     chat_http, store_http, chat_app, mutation_calls, _ = hitl_env
 
-    # 1. Request refund -> proposal raised (status=pending), zero Store API mutations.
     r1 = await chat_http.post(
         "/chat",
         json={"message": "Refund order 1042"},
@@ -88,13 +87,11 @@ async def test_refund_proposal_approve_and_duplicate_rejection(hitl_env) -> None
     assert proposal["expected_change"]
     assert mutation_calls == []
 
-    # Verify Store API still shows PAID.
     lookup_before = await store_http.get(
         "/orders/lookup?id=1042", headers={"Authorization": f"Bearer {TOKEN_A}"}
     )
     assert lookup_before.json()["order"]["status"] == "PAID"
 
-    # Sending another chat message while approval is pending returns 409.
     pending_block = await chat_http.post(
         "/chat",
         json={"message": "List paid orders", "thread_id": body["thread_id"]},
@@ -102,7 +99,6 @@ async def test_refund_proposal_approve_and_duplicate_rejection(hitl_env) -> None
     )
     assert pending_block.status_code == 409
 
-    # 2. Explicit approve executes refund (proposal status -> executed).
     r2 = await chat_http.post(
         f"/chat/{body['thread_id']}/decision",
         json={"approved": True, "proposal_id": proposal["proposal_id"]},
@@ -122,12 +118,10 @@ async def test_refund_proposal_approve_and_duplicate_rejection(hitl_env) -> None
     )
     assert lookup_after.json()["order"]["status"] == "REFUNDED"
 
-    # PII never stored in thread messages.
     serialized = "\n".join(str(m.content) for m in chat_app.state.threads[body["thread_id"]]["messages"])
     assert "@example.com" not in serialized
     assert "+1-555-" not in serialized
 
-    # 3. Duplicate approval attempt fails with 409 and does not mutate again.
     dup = await chat_http.post(
         f"/chat/{body['thread_id']}/decision",
         json={"approved": True, "proposal_id": proposal["proposal_id"]},
@@ -154,7 +148,6 @@ async def test_cancel_proposal_reject_never_executes(hitl_env) -> None:
     assert body["proposal"]["expected_status"] == "CANCELLED"
     assert mutation_calls == []
 
-    # Reject the proposal (proposal status -> rejected).
     r2 = await chat_http.post(
         f"/chat/{body['thread_id']}/decision",
         json={"approved": False, "proposal_id": body["proposal"]["proposal_id"]},
@@ -168,7 +161,6 @@ async def test_cancel_proposal_reject_never_executes(hitl_env) -> None:
     assert "rejected" in rejected["answer"].lower()
     assert mutation_calls == []
 
-    # A rejected proposal cannot subsequently be approved.
     approve_after_reject = await chat_http.post(
         f"/chat/{body['thread_id']}/decision",
         json={"approved": True, "proposal_id": body["proposal"]["proposal_id"]},
@@ -177,13 +169,11 @@ async def test_cancel_proposal_reject_never_executes(hitl_env) -> None:
     assert approve_after_reject.status_code == 409
     assert mutation_calls == []
 
-    # Order 1041 remains PLACED.
     lookup = await store_http.get(
         "/orders/lookup?id=1041", headers={"Authorization": f"Bearer {TOKEN_A}"}
     )
     assert lookup.json()["order"]["status"] == "PLACED"
 
-    # Thread can continue normally after rejection.
     follow_up = await chat_http.post(
         "/chat",
         json={"message": "Look up order 1041", "thread_id": body["thread_id"]},
@@ -204,7 +194,6 @@ async def test_decision_security_cross_merchant_unbound_and_mismatched_id(hitl_e
     thread_id = r1.json()["thread_id"]
     proposal_id = r1.json()["proposal"]["proposal_id"]
 
-    # Missing/invalid/unbound tokens fail closed.
     assert (
         await chat_http.post(
             f"/chat/{thread_id}/decision",
@@ -219,7 +208,6 @@ async def test_decision_security_cross_merchant_unbound_and_mismatched_id(hitl_e
         )
     ).status_code == 403
 
-    # Merchant B cannot approve Merchant A's proposal.
     cross = await chat_http.post(
         f"/chat/{thread_id}/decision",
         json={"approved": True, "proposal_id": proposal_id},
@@ -227,7 +215,6 @@ async def test_decision_security_cross_merchant_unbound_and_mismatched_id(hitl_e
     )
     assert cross.status_code == 403
 
-    # Unknown thread returns 404.
     unknown = await chat_http.post(
         "/chat/nonexistent-thread/decision",
         json={"approved": True, "proposal_id": proposal_id},
@@ -235,7 +222,6 @@ async def test_decision_security_cross_merchant_unbound_and_mismatched_id(hitl_e
     )
     assert unknown.status_code == 404
 
-    # Mismatched proposal_id returns 409 without executing.
     wrong_id = await chat_http.post(
         f"/chat/{thread_id}/decision",
         json={"approved": True, "proposal_id": "wrong-proposal-id"},
@@ -244,7 +230,6 @@ async def test_decision_security_cross_merchant_unbound_and_mismatched_id(hitl_e
     assert wrong_id.status_code == 409
     assert mutation_calls == []
 
-    # Order 1042 is still PAID.
     lookup = await store_http.get(
         "/orders/lookup?id=1042", headers={"Authorization": f"Bearer {TOKEN_A}"}
     )
@@ -254,7 +239,6 @@ async def test_decision_security_cross_merchant_unbound_and_mismatched_id(hitl_e
 async def test_stale_proposal_and_ineligible_requests_do_not_execute(hitl_env) -> None:
     chat_http, store_http, _, mutation_calls, _ = hitl_env
 
-    # Ineligible status (PLACED order 1041 cannot be refunded) -> no proposal raised.
     ineligible = await chat_http.post(
         "/chat",
         json={"message": "Refund order 1041"},
@@ -265,7 +249,6 @@ async def test_stale_proposal_and_ineligible_requests_do_not_execute(hitl_env) -
     assert ineligible.json()["proposal"] is None
     assert "cannot refund" in ineligible.json()["answer"].lower()
 
-    # Foreign order refund request -> fails lookup, no proposal raised.
     foreign = await chat_http.post(
         "/chat",
         json={"message": "Refund order 2041"},
@@ -275,7 +258,6 @@ async def test_stale_proposal_and_ineligible_requests_do_not_execute(hitl_env) -
     assert foreign.json()["status"] == "completed"
     assert foreign.json()["proposal"] is None
 
-    # Create a refund proposal for 1042, then mutate 1042 externally before approval.
     r1 = await chat_http.post(
         "/chat",
         json={"message": "Refund order 1042"},
@@ -290,7 +272,6 @@ async def test_stale_proposal_and_ineligible_requests_do_not_execute(hitl_env) -
     assert ext_cancel.status_code == 200
     mutation_calls.clear()
 
-    # Approval re-check detects state drift (PAID -> CANCELLED) and blocks /orders/refund.
     stale_res = await chat_http.post(
         f"/chat/{thread_id}/decision",
         json={"approved": True, "proposal_id": proposal_id},
@@ -333,7 +314,6 @@ async def test_concurrent_approvals_allow_only_one_mutation_and_return_409(hitl_
     )
     await entered.wait()
 
-    # Second concurrent request arrives while first approval is mid-execution -> immediate 409.
     res2 = await chat_http.post(
         f"/chat/{thread_id}/decision",
         json={"approved": True, "proposal_id": proposal_id},
@@ -419,7 +399,6 @@ async def test_backend_mutation_failure_marks_failed_and_prevents_replay(hitl_en
     proposal_id = r1.json()["proposal"]["proposal_id"]
     assert r1.json()["proposal"]["status"] == "pending"
 
-    # Approval hits backend 500 -> status=failed, proposal.status=failed, never reports success.
     failed = await chat_http.post(
         f"/chat/{thread_id}/decision",
         json={"approved": True, "proposal_id": proposal_id},
@@ -433,13 +412,11 @@ async def test_backend_mutation_failure_marks_failed_and_prevents_replay(hitl_en
     assert "has been refunded" not in failed_body["answer"].lower()
     assert "executed" not in failed_body["answer"].lower()
 
-    # Order 1042 is still PAID.
     lookup = await store_http.get(
         "/orders/lookup?id=1042", headers={"Authorization": f"Bearer {TOKEN_A}"}
     )
     assert lookup.json()["order"]["status"] == "PAID"
 
-    # Replaying /decision on the failed proposal is blocked with 409 (no accidental duplicate retry).
     replay = await chat_http.post(
         f"/chat/{thread_id}/decision",
         json={"approved": True, "proposal_id": proposal_id},
@@ -448,7 +425,6 @@ async def test_backend_mutation_failure_marks_failed_and_prevents_replay(hitl_en
     assert replay.status_code == 409
     assert len(mutation_calls) == 0  # Middleware intercepted before route ran
 
-    # Explicit recovery: user initiates a fresh request -> new pending proposal -> succeeds once backend recovers.
     fail_refund = False
     r_retry = await chat_http.post(
         "/chat",
@@ -482,7 +458,6 @@ async def test_decision_requires_non_empty_proposal_id_and_returns_409_on_mismat
     thread_id = r1.json()["thread_id"]
     proposal_id = r1.json()["proposal"]["proposal_id"]
 
-    # Missing, null, empty, and whitespace-only proposal_id are rejected (422).
     for bad_payload in [
         {"approved": True},
         {"approved": True, "proposal_id": None},
@@ -496,7 +471,6 @@ async def test_decision_requires_non_empty_proposal_id_and_returns_409_on_mismat
         )
         assert bad_resp.status_code == 422
 
-    # Mismatched non-empty proposal_id returns 409 without resolving the proposal.
     mismatch = await chat_http.post(
         f"/chat/{thread_id}/decision",
         json={"approved": True, "proposal_id": "different-proposal-id"},
@@ -505,7 +479,6 @@ async def test_decision_requires_non_empty_proposal_id_and_returns_409_on_mismat
     assert mismatch.status_code == 409
     assert mutation_calls == []
 
-    # Valid proposal_id still succeeds afterwards.
     ok = await chat_http.post(
         f"/chat/{thread_id}/decision",
         json={"approved": True, "proposal_id": proposal_id},
@@ -530,7 +503,6 @@ async def test_approval_exception_releases_claim_and_preserves_pending_checkpoin
     thread_id = r1.json()["thread_id"]
     proposal_id = r1.json()["proposal"]["proposal_id"]
 
-    # Simulate an unhandled exception during graph.ainvoke(Command(resume=...)) before resolution.
     real_ainvoke = chat_app.state.graph.ainvoke
     calls = 0
 
@@ -550,7 +522,6 @@ async def test_approval_exception_releases_claim_and_preserves_pending_checkpoin
     assert err_resp.status_code == 500
     assert mutation_calls == []
 
-    # Claim was released and the pending graph checkpoint is still intact.
     assert proposal_id not in chat_app.state.claimed_proposals
     snap = await chat_app.state.graph.aget_state(
         {"configurable": {"thread_id": thread_id, "auth_header": "", "merchant": "merchant_a"}}
@@ -558,7 +529,6 @@ async def test_approval_exception_releases_claim_and_preserves_pending_checkpoin
     assert snap.interrupts
     assert snap.interrupts[0].value["proposal_id"] == proposal_id
 
-    # Retrying the same pending proposal now succeeds and keeps the claim permanently.
     retry_resp = await chat_http.post(
         f"/chat/{thread_id}/decision",
         json={"approved": True, "proposal_id": proposal_id},
@@ -585,7 +555,6 @@ async def test_post_resolution_state_read_exception_keeps_claim(hitl_env) -> Non
     thread_id = r1.json()["thread_id"]
     proposal_id = r1.json()["proposal"]["proposal_id"]
 
-    # Simulate a failure reading state AFTER graph.ainvoke(Command(resume=...)) resolved.
     real_aget_state = chat_app.state.graph.aget_state
     state_calls = 0
 
@@ -607,7 +576,6 @@ async def test_post_resolution_state_read_exception_keeps_claim(hitl_env) -> Non
     # Because resolution completed, the claim MUST NOT be released.
     assert proposal_id in chat_app.state.claimed_proposals
 
-    # Subsequent retry must fail with 409 and never execute a duplicate refund.
     chat_app.state.graph.aget_state = real_aget_state  # type: ignore[method-assign]
     dup_resp = await chat_http.post(
         f"/chat/{thread_id}/decision",

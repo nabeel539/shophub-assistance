@@ -114,7 +114,6 @@ async def test_jsonrpc_list_and_lookup_with_legacy_envelope(a2a_env) -> None:
     assert own["order"]["id"] == "1042"
     assert own["legacy_response"]["status"] is True
 
-    # Foreign and missing orders preserve HTTP 200 + status=false.
     foreign = await _send_a2a_action(client, "lookup_order", {"id": "2041"}, token=TOKEN_A)
     missing = await _send_a2a_action(client, "lookup_order", {"id": "9999"}, token=TOKEN_A)
     assert foreign["ok"] is False
@@ -129,7 +128,6 @@ async def test_jsonrpc_list_and_lookup_with_legacy_envelope(a2a_env) -> None:
 async def test_bearer_token_forwarded_per_request_without_caching(a2a_env) -> None:
     client, _, _ = a2a_env
 
-    # Alternating Merchant A -> Merchant B -> Merchant A on the same client/server.
     res_a1 = await _send_a2a_action(client, "lookup_order", {"id": "1042"}, token=TOKEN_A)
     res_b1 = await _send_a2a_action(client, "lookup_order", {"id": "2041"}, token=TOKEN_B)
     res_b_cross = await _send_a2a_action(client, "lookup_order", {"id": "1042"}, token=TOKEN_B)
@@ -140,7 +138,6 @@ async def test_bearer_token_forwarded_per_request_without_caching(a2a_env) -> No
     assert res_b_cross["ok"] is False and res_b_cross["legacy_response"]["status"] is False
     assert res_a2["ok"] is False and res_a2["legacy_response"]["status"] is False
 
-    # Missing token and unbound token fail closed.
     no_auth = await _send_a2a_action(client, "list_orders", {}, token=None)
     assert no_auth["ok"] is False and no_auth["status_code"] == 401
 
@@ -151,19 +148,16 @@ async def test_bearer_token_forwarded_per_request_without_caching(a2a_env) -> No
 async def test_refund_cancel_and_state_transition_errors(a2a_env) -> None:
     client, _, _ = a2a_env
 
-    # Foreign refund/cancel returns 404.
     foreign_refund = await _send_a2a_action(client, "refund_order", {"id": "2041"}, token=TOKEN_A)
     assert foreign_refund["ok"] is False
     assert foreign_refund["status_code"] == 404
     assert foreign_refund["error"] == "order_not_found"
 
-    # Invalid state transition (PLACED cannot be refunded) returns 409.
     invalid_refund = await _send_a2a_action(client, "refund_order", {"id": "1041"}, token=TOKEN_A)
     assert invalid_refund["ok"] is False
     assert invalid_refund["status_code"] == 409
     assert invalid_refund["error"] == "invalid_state_transition"
 
-    # Valid cancel (PLACED -> CANCELLED) and valid refund (PAID -> REFUNDED).
     cancelled = await _send_a2a_action(client, "cancel_order", {"id": "1041"}, token=TOKEN_A)
     assert cancelled["ok"] is True
     assert cancelled["order"]["status"] == "CANCELLED"
@@ -172,7 +166,6 @@ async def test_refund_cancel_and_state_transition_errors(a2a_env) -> None:
     assert refunded["ok"] is True
     assert refunded["order"]["status"] == "REFUNDED"
 
-    # Duplicate refund returns 409.
     repeat_refund = await _send_a2a_action(client, "refund_order", {"id": "1042"}, token=TOKEN_A)
     assert repeat_refund["ok"] is False
     assert repeat_refund["status_code"] == 409

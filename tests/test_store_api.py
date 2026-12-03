@@ -82,7 +82,6 @@ def test_merchant_isolation_on_list_and_lookup(client: TestClient) -> None:
     assert paid_a
     assert all(o["merchant"] == "merchant_a" and o["status"] == "PAID" for o in paid_a)
 
-    # Own order lookup returns HTTP 200 + status=True.
     own = client.get("/orders/lookup?id=1042", headers=_auth(TOKEN_A))
     assert own.status_code == 200
     assert own.json()["status"] is True
@@ -102,13 +101,11 @@ def test_merchant_isolation_on_list_and_lookup(client: TestClient) -> None:
 
 
 def test_merchant_isolation_on_mutations(client: TestClient) -> None:
-    # Merchant A cannot refund or cancel Merchant B's order -> HTTP 404.
     res_refund = client.post("/orders/refund", json={"id": "2041"}, headers=_auth(TOKEN_A))
     res_cancel = client.post("/orders/cancel", json={"id": "2040"}, headers=_auth(TOKEN_A))
     assert res_refund.status_code == 404
     assert res_cancel.status_code == 404
 
-    # Unknown order also returns HTTP 404.
     assert client.post("/orders/refund", json={"id": "9999"}, headers=_auth(TOKEN_A)).status_code == 404
     assert client.post("/orders/cancel", json={"id": "9999"}, headers=_auth(TOKEN_A)).status_code == 404
 
@@ -129,7 +126,6 @@ def test_refund_state_transitions(client: TestClient, order_id: str, expected_co
     assert res.status_code == expected_code
     if expected_code == 200:
         assert res.json()["status"] == "REFUNDED"
-        # Repeat refund must return 409.
         repeat = client.post("/orders/refund", json={"id": order_id}, headers=_auth(TOKEN_A))
         assert repeat.status_code == 409
 

@@ -71,7 +71,6 @@ async def stream_env():
 async def test_sse_stream_emits_tool_and_token_events(stream_env) -> None:
     chat_http, _ = stream_env
 
-    # Fail closed before streaming starts.
     unauth = await chat_http.post("/chat/stream", json={"message": "List paid orders"})
     assert unauth.status_code == 401
     unbound = await chat_http.post(
@@ -130,7 +129,6 @@ async def test_sse_stream_hitl_proposal_and_decision_stream(stream_env) -> None:
     thread_id = done1["thread_id"]
     proposal_id = done1["proposal"]["proposal_id"]
 
-    # Stream the approval execution.
     r2 = await chat_http.post(
         f"/chat/{thread_id}/decision/stream",
         json={"approved": True, "proposal_id": proposal_id},
@@ -179,7 +177,6 @@ def test_sqlite_persistence_survives_process_restart(tmp_path: Path) -> None:
         transport=httpx.ASGITransport(app=orders_app), base_url="http://orders-agent"
     )
 
-    # Process 1: start a conversation and create an interrupted refund proposal.
     app1 = create_chat_app(settings=cfg, store_http=store_http, a2a_http=a2a_http)
     with TestClient(app1) as client1:
         q_resp = client1.post(
@@ -202,10 +199,8 @@ def test_sqlite_persistence_survives_process_restart(tmp_path: Path) -> None:
 
     assert db_file.exists()
 
-    # Process 2 (fresh FastAPI app & empty in-memory app.state): restore from SQLite.
     app2 = create_chat_app(settings=cfg, store_http=store_http, a2a_http=a2a_http)
     with TestClient(app2) as client2:
-        # 1. Cross-merchant access to restored thread must still fail with 403.
         hijack = client2.post(
             "/chat",
             json={"message": "Continue", "thread_id": chat_tid},
@@ -213,7 +208,6 @@ def test_sqlite_persistence_survives_process_restart(tmp_path: Path) -> None:
         )
         assert hijack.status_code == 403
 
-        # 2. Merchant A can continue the restored thread.
         cont = client2.post(
             "/chat",
             json={"message": "Look up order 1042", "thread_id": chat_tid},
@@ -222,7 +216,6 @@ def test_sqlite_persistence_survives_process_restart(tmp_path: Path) -> None:
         assert cont.status_code == 200
         assert "1042" in cont.json()["answer"]
 
-        # 3. Merchant B cannot approve Merchant A's restored proposal.
         cross_decide = client2.post(
             f"/chat/{hitl_tid}/decision",
             json={"approved": True, "proposal_id": proposal_id},
@@ -230,7 +223,6 @@ def test_sqlite_persistence_survives_process_restart(tmp_path: Path) -> None:
         )
         assert cross_decide.status_code == 403
 
-        # 4. Merchant A approves the restored interrupted proposal after restart.
         approve = client2.post(
             f"/chat/{hitl_tid}/decision",
             json={"approved": True, "proposal_id": proposal_id},
@@ -240,7 +232,6 @@ def test_sqlite_persistence_survives_process_restart(tmp_path: Path) -> None:
         assert approve.json()["status"] == "completed"
         assert approve.json()["proposal"]["status"] == "executed"
 
-        # 5. Re-approval after restart & execution is blocked with 409.
         replay = client2.post(
             f"/chat/{hitl_tid}/decision",
             json={"approved": True, "proposal_id": proposal_id},
@@ -248,14 +239,12 @@ def test_sqlite_persistence_survives_process_restart(tmp_path: Path) -> None:
         )
         assert replay.status_code == 409
 
-    # Verify Store API actually executed the refund once.
     with TestClient(store_app) as store_client:
         order_1042 = store_client.get(
             "/orders/lookup?id=1042", headers={"Authorization": f"Bearer {TOKEN_A}"}
         ).json()["order"]
         assert order_1042["status"] == "REFUNDED"
 
-    # Verify neither bearer tokens nor raw customer PII were written into SQLite checkpoints.
     conn = sqlite3.connect(db_file)
     try:
         blobs = conn.execute("SELECT checkpoint, metadata FROM checkpoints").fetchall()

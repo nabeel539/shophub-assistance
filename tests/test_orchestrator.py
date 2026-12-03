@@ -123,14 +123,12 @@ async def test_orchestrator_lookup_and_legacy_status_false_failure(orchestrator_
     assert "Maria Gonzalez" in found["answer"]
     assert "PAID" in found["answer"]
 
-    # Missing order returns HTTP 200 with status=false; orchestrator must treat it as failure.
     missing = await run_orchestrator_turn(graph, "Look up order 9999", TOKEN_A)
     assert "failed" in missing["answer"].lower() or "not found" in missing["answer"].lower()
     tool_msgs = [m for m in missing["messages"] if isinstance(m, ToolMessage)]
     assert len(tool_msgs) == 1
     assert '"status": false' in tool_msgs[0].content.lower()
 
-    # Foreign order (Merchant B's 2041 queried by Merchant A) must also fail cleanly.
     foreign = await run_orchestrator_turn(graph, "Look up order 2041", TOKEN_A)
     assert "not found" in foreign["answer"].lower()
     assert "Hannah" not in foreign["answer"]
@@ -149,6 +147,5 @@ async def test_orchestrator_forwards_bearer_token_per_request(orchestrator_env) 
     assert "not found" in res_b_cross["answer"].lower()
     assert "Maria Gonzalez" in res_a_again["answer"]
 
-    # Token must never be stored in message state.
     for msg in res_a["messages"] + res_b["messages"]:
         assert "mock-token-merchant" not in str(msg.content)

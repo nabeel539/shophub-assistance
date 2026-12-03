@@ -280,7 +280,6 @@ class FakeShopHubChatModel(BaseChatModel):
             )
             return f"Paid orders not shipped for over 3 days ({len(overdue)}): {items}."
 
-        # Match customer name queries like "what did customer Maria order last?"
         query_words = {w for w in re.findall(r"[a-z]{3,}", lowered) if w not in {"what", "did", "customer", "order", "last", "orders", "show", "list", "all", "the", "for"}}
         matched = [
             o
