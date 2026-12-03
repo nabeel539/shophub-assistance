@@ -20,6 +20,7 @@ RUN groupadd --system appuser \
     && useradd --system --gid appuser --create-home appuser
 
 WORKDIR /app
+RUN chown appuser:appuser /app
 COPY --from=builder /opt/venv /opt/venv
 COPY --chown=appuser:appuser pyproject.toml requirements.txt ./
 COPY --chown=appuser:appuser src ./src

@@ -12,8 +12,9 @@ from typing import Any, Literal
 from uuid import uuid4
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException, status
+from fastapi import FastAPI, HTTPException, Request, Security, status
 from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessageChunk, HumanMessage
 from langgraph.checkpoint.memory import MemorySaver
@@ -196,6 +197,7 @@ def create_app(
             yield
 
     app = FastAPI(title="ShopHub Orchestrator Chat API", version="0.1.0", lifespan=lifespan)
+    bearer_scheme = HTTPBearer(auto_error=False)
     app.state.threads = {}
     app.state.thread_locks = {}
     app.state.claimed_proposals = set()
@@ -415,8 +417,10 @@ def create_app(
     @app.post("/chat", response_model=ChatResponse)
     async def chat(
         payload: ChatRequest,
-        authorization: str | None = Header(default=None),
+        request: Request,
+        _credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
     ) -> ChatResponse:
+        authorization = request.headers.get("authorization")
         caller, thread_id, run_cfg, run_ctx, lock = await _prepare_chat_turn(payload, authorization)
         try:
             result = await app.state.graph.ainvoke(
@@ -460,8 +464,10 @@ def create_app(
     @app.post("/chat/stream")
     async def chat_stream(
         payload: ChatRequest,
-        authorization: str | None = Header(default=None),
+        request: Request,
+        _credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
     ) -> StreamingResponse:
+        authorization = request.headers.get("authorization")
         caller, thread_id, run_cfg, run_ctx, lock = await _prepare_chat_turn(payload, authorization)
         return StreamingResponse(
             _stream_graph_run(
@@ -479,8 +485,10 @@ def create_app(
     async def decide(
         thread_id: str,
         payload: DecisionRequest,
-        authorization: str | None = Header(default=None),
+        request: Request,
+        _credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
     ) -> ChatResponse:
+        authorization = request.headers.get("authorization")
         caller, run_cfg, run_ctx, proposal, proposal_id, lock = await _prepare_decision(
             thread_id, payload, authorization
         )
@@ -553,8 +561,10 @@ def create_app(
     async def decide_stream(
         thread_id: str,
         payload: DecisionRequest,
-        authorization: str | None = Header(default=None),
+        request: Request,
+        _credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
     ) -> StreamingResponse:
+        authorization = request.headers.get("authorization")
         caller, run_cfg, run_ctx, proposal, proposal_id, lock = await _prepare_decision(
             thread_id, payload, authorization
         )
