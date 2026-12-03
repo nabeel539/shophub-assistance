@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -10,7 +11,7 @@ REDACTED_PHONE = "[REDACTED_PHONE]"
 REDACTED_TOKEN = "[REDACTED_TOKEN]"
 
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+\b", re.IGNORECASE)
+_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=:-]+", re.IGNORECASE)
 
 # Match common international and local phone formats without matching YYYY-MM-DD dates or 4-6 digit IDs.
 _PHONE_PATTERNS = (
@@ -47,6 +48,23 @@ _INJECTION_PATTERNS = (
 
 _REQUIRED_ORDER_FIELDS = ("id", "merchant", "customer_name", "status", "total", "placed_at")
 _ALLOWED_STATUSES = frozenset({"PLACED", "PAID", "SHIPPED", "DELIVERED", "CANCELLED", "REFUNDED"})
+_ALLOWED_ACTIONS = frozenset({"list_orders", "lookup_order", "refund_order", "cancel_order"})
+_ALLOWED_ERROR_CODES = frozenset(
+    {
+        "missing_authorization",
+        "store_api_unreachable",
+        "store_api_error",
+        "order_not_found",
+        "invalid_state_transition",
+        "invalid_arguments",
+        "unknown_action",
+        "invalid_request",
+        "a2a_transport_error",
+        "invalid_a2a_response",
+        "unknown_tool",
+    }
+)
+_GENERIC_ERROR_CODE = "tool_execution_error"
 
 
 def redact_pii_text(text: str) -> str:
@@ -118,12 +136,41 @@ def _sanitize_order(raw_order: Any, expected_merchant: str | None = None) -> dic
 
 
 def _safe_error_message(message: Any) -> str:
-    text = redact_pii_text(str(message or "Request could not be completed."))
-    # Strip internal tracebacks or multiline internals if accidentally present.
-    first_line = text.splitlines()[0].strip() if text else "Request could not be completed."
-    if "traceback" in first_line.lower():
+    if not isinstance(message, str) or not message.strip():
+        return "Request could not be completed."
+    text = redact_pii_text(message)
+    if "traceback" in text.lower():
         return "Internal service error."
-    return first_line[:240]
+    first_line = text.splitlines()[0].strip()
+    return first_line[:240] if first_line else "Request could not be completed."
+
+
+def _normalize_action(raw_action: Any, fallback: str) -> str:
+    if isinstance(raw_action, str):
+        candidate = raw_action.strip()
+        if candidate in _ALLOWED_ACTIONS:
+            return candidate
+    return fallback if fallback in _ALLOWED_ACTIONS else "unknown_action"
+
+
+def _normalize_error_code(raw_error: Any) -> str:
+    if isinstance(raw_error, str):
+        candidate = raw_error.strip()
+        if candidate in _ALLOWED_ERROR_CODES:
+            return candidate
+    return _GENERIC_ERROR_CODE
+
+
+def _normalize_status_code(raw_status: Any) -> int | None:
+    if isinstance(raw_status, bool):
+        return None
+    if isinstance(raw_status, int):
+        code = raw_status
+    elif isinstance(raw_status, float) and math.isfinite(raw_status) and raw_status.is_integer():
+        code = int(raw_status)
+    else:
+        return None
+    return code if 100 <= code <= 599 else None
 
 
 def sanitize_tool_result(
@@ -132,23 +179,26 @@ def sanitize_tool_result(
     expected_merchant: str | None = None,
 ) -> dict[str, Any]:
     """Validate structure and sanitize PII/injections before adding tool results to LangGraph state."""
+    safe_fallback_action = _normalize_action(action, "unknown_action")
     if not isinstance(raw_result, dict) or not isinstance(raw_result.get("ok"), bool):
         return {
             "ok": False,
-            "action": action,
+            "action": safe_fallback_action,
             "error": "invalid_tool_response",
             "message": "Orders service returned a malformed response.",
         }
 
+    resp_action = _normalize_action(raw_result.get("action"), safe_fallback_action)
     if not raw_result["ok"]:
         sanitized_err: dict[str, Any] = {
             "ok": False,
-            "action": str(raw_result.get("action") or action),
-            "error": str(raw_result.get("error") or "store_api_error"),
+            "action": resp_action,
+            "error": _normalize_error_code(raw_result.get("error")),
             "message": _safe_error_message(raw_result.get("message")),
         }
-        if "status_code" in raw_result:
-            sanitized_err["status_code"] = raw_result["status_code"]
+        status_code = _normalize_status_code(raw_result.get("status_code"))
+        if status_code is not None:
+            sanitized_err["status_code"] = status_code
         legacy = raw_result.get("legacy_response")
         if isinstance(legacy, dict) and legacy.get("status") is False:
             sanitized_err["legacy_response"] = {
@@ -157,7 +207,6 @@ def sanitize_tool_result(
             }
         return sanitized_err
 
-    resp_action = str(raw_result.get("action") or action)
     try:
         if resp_action == "lookup_order":
             sanitized_order = _sanitize_order(

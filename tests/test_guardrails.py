@@ -253,3 +253,60 @@ def test_tool_result_validation_handles_malformed_and_legacy_errors() -> None:
     assert sanitized_fail["ok"] is False
     assert sanitized_fail["status_code"] == 200
     assert sanitized_fail["legacy_response"] == {"status": False, "message": "Order not found"}
+
+
+def test_error_fields_cannot_leak_pii_or_bearer_tokens() -> None:
+    malicious_error = {
+        "ok": False,
+        "action": "leak maria@example.com",
+        "error": "alice@example.com +1-555-0142 Bearer secret-token-123",
+        "status_code": "500 alice@example.com +1-555-0142 Bearer secret-token-123",
+        "message": "Failed for maria@example.com phone +1-555-0142 auth Bearer secret-token-123",
+        "legacy_response": {
+            "status": False,
+            "message": "Lookup failed maria@example.com +1-555-0142 Bearer secret-token-123",
+        },
+    }
+    sanitized = sanitize_tool_result("lookup_order", malicious_error)
+    serialized = json.dumps(sanitized)
+
+    assert "maria@example.com" not in serialized
+    assert "alice@example.com" not in serialized
+    assert "+1-555-0142" not in serialized
+    assert "secret-token-123" not in serialized
+    assert sanitized["action"] == "lookup_order"
+    assert sanitized["error"] == "tool_execution_error"
+    assert "status_code" not in sanitized
+
+
+def test_error_code_and_status_code_allowlist_normalization() -> None:
+    valid_error = {
+        "ok": False,
+        "action": "lookup_order",
+        "error": "order_not_found",
+        "status_code": 200.0,  # Protobuf Value float representation of HTTP 200
+        "message": "Order not found",
+    }
+    sanitized_valid = sanitize_tool_result("lookup_order", valid_error)
+    assert sanitized_valid["error"] == "order_not_found"
+    assert sanitized_valid["status_code"] == 200
+    assert type(sanitized_valid["status_code"]) is int
+
+    for bad_error_val, bad_status in [
+        ("arbitrary_unknown_code", 999),
+        (123, True),
+        ({"nested": "leak"}, "200"),
+        (None, 200.5),
+    ]:
+        sanitized_bad = sanitize_tool_result(
+            "list_orders",
+            {
+                "ok": False,
+                "action": "list_orders",
+                "error": bad_error_val,
+                "status_code": bad_status,
+                "message": "Failure",
+            },
+        )
+        assert sanitized_bad["error"] == "tool_execution_error"
+        assert "status_code" not in sanitized_bad
