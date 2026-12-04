@@ -149,3 +149,15 @@ async def test_orchestrator_forwards_bearer_token_per_request(orchestrator_env) 
 
     for msg in res_a["messages"] + res_b["messages"]:
         assert "mock-token-merchant" not in str(msg.content)
+
+
+async def test_fake_model_handles_casual_greetings_without_listing_all_orders(orchestrator_env) -> None:
+    graph, _ = orchestrator_env
+
+    greeting = await run_orchestrator_turn(graph, "Hii", TOKEN_A)
+    assert "shophub support assistant" in greeting["answer"].lower()
+    tool_calls = [tc for m in greeting["messages"] if isinstance(m, AIMessage) for tc in m.tool_calls]
+    assert tool_calls == []
+
+    lookup_with_hi = await run_orchestrator_turn(graph, "Hi, look up order 1042", TOKEN_A)
+    assert "Maria Gonzalez" in lookup_with_hi["answer"]

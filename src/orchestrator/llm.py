@@ -35,6 +35,10 @@ _STATUS_KEYWORDS: dict[str, str] = {
     "canceled": "CANCELLED",
     "refunded": "REFUNDED",
 }
+_CASUAL_GREETING_RE = re.compile(
+    r"^\s*(?:hi+|hello+|hey+|good\s+(?:morning|afternoon|evening)|how\s+are\s+you|thanks|thank\s+you)[!.,?\s]*$",
+    re.IGNORECASE,
+)
 
 
 def _extract_order_id(text: str) -> str | None:
@@ -153,6 +157,14 @@ class FakeShopHubChatModel(BaseChatModel):
             yield chunk
 
     def _plan_tool_call(self, user_text: str) -> AIMessage:
+        if _CASUAL_GREETING_RE.fullmatch(user_text):
+            return AIMessage(
+                content=(
+                    "Hello! I'm the ShopHub Support Assistant. Ask me about your store's orders "
+                    "(for example: \"Which paid orders have not shipped in 3 days?\", "
+                    "\"Look up order 1042\", or \"Refund order 1042\")."
+                )
+            )
         order_id = _extract_order_id(user_text)
         if order_id is not None:
             if re.search(r"\brefund\b", user_text, re.IGNORECASE):

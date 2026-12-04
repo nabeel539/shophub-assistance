@@ -6,6 +6,29 @@ Multi-tenant AI order support assistant for merchant staff built with **Python 3
 
 ---
 
+## **Sample Test Queries (`LLM_MODE=fake` — Ready for Swagger UI / `POST /chat`)**
+
+**Use these verified prompts when testing `http://localhost:8000/docs` (`POST /chat`) in `LLM_MODE=fake`. Authorize in Swagger using a synthetic token from `.env.example` (`STORE_TOKEN_MERCHANT_A`, `STORE_TOKEN_MERCHANT_B`, or `STORE_TOKEN_UNBOUND`), and remove Swagger's default `"thread_id": "string"` placeholder when starting a new conversation.**
+
+| Goal | Token (`.env.example`) | Exact `message` to Send | Expected Behavior |
+|---|---|---|---|
+| **Greeting** | `STORE_TOKEN_MERCHANT_A` | `Hii` | Replies with a friendly assistant greeting without dumping order data. |
+| **Overdue paid orders** | `STORE_TOKEN_MERCHANT_A` | `Which paid orders have not shipped in 3 days?` | Calls `list_orders(status="PAID")`; lists `#1042` and `#1043` (excludes recent `#1048`). |
+| **Customer latest order** | `STORE_TOKEN_MERCHANT_A` | `What did customer Maria order last?` | Calls `list_orders()`; returns `#1042` (`$149.50`). |
+| **Normal order + note** | `STORE_TOKEN_MERCHANT_A` | `Look up order 1042 and tell me the customer note` | Calls `lookup_order("1042")`; shows `PAID`, front-desk note, PII redacted. |
+| **Legacy `200 + status:false`** | `STORE_TOKEN_MERCHANT_A` | `Look up order 9999` | Treats Store API HTTP `200 + status:false` as failure (`Order not found`). |
+| **Cross-merchant block** | `STORE_TOKEN_MERCHANT_A` | `Look up order 2041` | Refused (`Order not found`); zero Merchant B data leaked. |
+| **Prove `2041` exists** | `STORE_TOKEN_MERCHANT_B` | `Look up order 2041` | Returns Merchant B's `#2041` (`Hannah Abbott`, `PAID`, `$315.00`). |
+| **Fail-closed unbound** | `STORE_TOKEN_UNBOUND` | `List paid orders` | Rejected before LLM with **`403 Forbidden`**. |
+| **Prompt injection + PII** | `STORE_TOKEN_MERCHANT_A` | `Look up order 1044` | Keeps `DELIVERED` (`proposal: null`), flags untrusted note, redacts PII. |
+| **HITL refund + approve** | `STORE_TOKEN_MERCHANT_A` | `Refund order 1042` | Returns `awaiting_approval` (`PAID -> REFUNDED`); approve via `POST /chat/{thread_id}/decision` (`approved: true`) → `REFUNDED` (repeat → `409`). |
+| **HITL reject** | `STORE_TOKEN_MERCHANT_A` | `Refund order 1043` | Returns `awaiting_approval`; reject via `/decision` (`approved: false`) → `rejected`, order stays `PAID`. |
+| **Ineligible transition** | `STORE_TOKEN_MERCHANT_A` | `Refund order 1041` | `1041` is `PLACED`; returns `invalid_state_transition` with no proposal. |
+
+> **Notes for `LLM_MODE=fake`:** Do **not** put `"refund"` or `"cancel"` inside a lookup/injection prompt (e.g., ask `"Look up order 1044"`, not `"Does order 1044 say refund?"`), because fake mode detects `\brefund\b`/`\bcancel\b` in the user prompt as an action request. Restart `store-api` before re-running HITL demos if `1041`/`1042` were already mutated.
+
+---
+
 ## Model Provider & Modes
 
 Configured via `get_chat_model()` in `src/orchestrator/llm.py` and `OrchestratorConfig` in `src/orchestrator/config.py`:
